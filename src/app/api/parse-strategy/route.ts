@@ -14,6 +14,9 @@ export async function POST(req: NextRequest) {
     if (!prompt || typeof prompt !== "string") {
       return NextResponse.json({ error: "prompt required" }, { status: 400 });
     }
+    if (prompt.length > 2000) {
+      return NextResponse.json({ error: "prompt too long (max 2000 characters)" }, { status: 400 });
+    }
 
     const hash = createHash("sha256").update(prompt.trim().toLowerCase()).digest("hex").slice(0, 32);
     const cacheKey = `strategy:nl:${hash}`;

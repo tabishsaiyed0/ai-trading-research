@@ -4,15 +4,16 @@ import { z } from "zod";
 import { strategySchema, Strategy } from "@/lib/strategy/schema";
 import { runBacktest } from "@/lib/backtest/engine";
 import { generateMockOHLCV } from "@/lib/backtest/mock";
-import { cacheSet } from "@/lib/redis";
+import { cacheGet, cacheSet } from "@/lib/redis";
 import { putJsonToS3, isS3Configured } from "@/lib/aws/s3";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { getOHLCV } from "@/lib/market-data";
 import { resolveDateWindow, isoDateOnly } from "@/lib/market-data/utils";
-import type { OHLCV } from "@/lib/backtest/types";
+import type { OHLCV, EnrichedBacktestResult } from "@/lib/backtest/types";
 
 const MAX_SYMBOLS = 5;
 const FANOUT_TIMEOUT_MS = 30000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 const bodySchema = z.object({
   strategy: z.unknown(),
@@ -30,8 +31,25 @@ function strategyHash(strategy: Strategy): string {
   return createHash("sha256").update(JSON.stringify(strategy)).digest("hex").slice(0, 16);
 }
 
-function backtestCacheKey(symbol: string, strategy: Strategy, timeframe: string): string {
-  return `backtest:${sanitizeForKey(symbol)}:${strategyHash(strategy)}:${timeframe}`;
+function backtestCacheKey(
+  symbol: string,
+  strategy: Strategy,
+  timeframe: string,
+  startIso: string,
+  endIso: string,
+  initialCapital: number,
+  useMock: boolean
+): string {
+  return [
+    "backtest",
+    "v2",
+    sanitizeForKey(symbol),
+    strategyHash(strategy),
+    timeframe,
+    `${startIso}_${endIso}`,
+    initialCapital,
+    useMock ? "mock" : "live",
+  ].join(":");
 }
 
 function s3KeyFor(symbol: string, strategyName: string): string {
@@ -45,31 +63,52 @@ async function processSymbol(
   requestedStart: string | undefined,
   requestedEnd: string | undefined,
   initialCapital: number,
-  useMock: boolean
-) {
+  useMock: boolean,
+  signal?: AbortSignal
+): Promise<EnrichedBacktestResult> {
+  const { start, end } = resolveDateWindow(timeframe, requestedStart, requestedEnd);
+  const requestedStartIso = isoDateOnly(start);
+  const requestedEndIso = isoDateOnly(end);
+
+  const cacheKey = backtestCacheKey(
+    symbol,
+    strategy,
+    timeframe,
+    requestedStartIso,
+    requestedEndIso,
+    initialCapital,
+    useMock
+  );
+
+  try {
+    const cached = await cacheGet<EnrichedBacktestResult>(cacheKey);
+    if (cached) return cached;
+  } catch {
+    // cache is optional
+  }
+
   let ohlcv: OHLCV[] | null = null;
   let source = "unknown";
-  let startIso: string | undefined;
-  let endIso: string | undefined;
+  let startIso: string | undefined = requestedStartIso;
+  let endIso: string | undefined = requestedEndIso;
 
   if (useMock) {
-    const seed = `${symbol}:${timeframe}:${requestedStart ?? "2023-01-01"}`;
-    const { start, end } = resolveDateWindow(timeframe, requestedStart, requestedEnd);
+    const seed = `${symbol}:${timeframe}:${requestedStart ?? requestedStartIso}`;
     const ms = end.getTime() - start.getTime();
-    const days = Math.max(30, Math.min(2000, Math.ceil(ms / (24 * 60 * 60 * 1000))));
-    ohlcv = generateMockOHLCV(days, 100, isoDateOnly(start), seed);
-    if (requestedEnd) {
-      ohlcv = ohlcv.filter((b) => b.timestamp <= requestedEnd!);
-    }
+    const days = Math.max(30, Math.min(2000, Math.ceil(ms / DAY_MS)));
+    ohlcv = generateMockOHLCV(days, 100, requestedStartIso, seed);
+    // generateMockOHLCV emits one bar per weekday, so `days` bars span more
+    // calendar time than requested. Clip to the resolved window.
+    const mockEnd = requestedEnd ?? requestedEndIso;
+    ohlcv = ohlcv.filter((b) => b.timestamp <= mockEnd);
     source = "mock";
-    startIso = isoDateOnly(start);
-    endIso = isoDateOnly(end);
   } else {
     const result = await getOHLCV({
       symbol,
       timeframe,
       startDate: requestedStart,
       endDate: requestedEnd,
+      signal,
     });
     ohlcv = result.ohlcv;
     source = result.source;
@@ -83,7 +122,7 @@ async function processSymbol(
 
   const result = runBacktest(strategy, ohlcv, initialCapital);
 
-  const enriched = {
+  const enriched: EnrichedBacktestResult = {
     ...result,
     symbol,
     timeframe,
@@ -101,9 +140,19 @@ async function processSymbol(
     }).catch(() => {});
   }
 
-  void cacheSet(backtestCacheKey(symbol, strategy, timeframe), enriched, 300).catch(() => {});
+  void cacheSet(cacheKey, enriched, 300).catch(() => {});
 
   return enriched;
+}
+
+function abortPromise(signal: AbortSignal): Promise<never> {
+  return new Promise<never>((_, reject) => {
+    if (signal.aborted) {
+      reject(new Error("fanout timed out"));
+      return;
+    }
+    signal.addEventListener("abort", () => reject(new Error("fanout timed out")), { once: true });
+  });
 }
 
 export async function POST(req: NextRequest) {
@@ -140,7 +189,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "endDate must be a valid date" }, { status: 400 });
     }
 
-    const symbols = strategy.universe.symbols.map((s) => s.trim().toUpperCase()).filter(Boolean);
+    const symbols = [
+      ...new Set(strategy.universe.symbols.map((s) => s.trim().toUpperCase()).filter(Boolean)),
+    ];
     if (symbols.length === 0) {
       return NextResponse.json({ error: "strategy.universe.symbols must contain at least one symbol" }, { status: 400 });
     }
@@ -155,7 +206,15 @@ export async function POST(req: NextRequest) {
     if (symbols.length === 1) {
       const symbol = symbols[0];
       try {
-        const enriched = await processSymbol(strategy, symbol, tf, requestedStart, requestedEnd, initialCapital, useMock);
+        const enriched = await processSymbol(
+          strategy,
+          symbol,
+          tf,
+          requestedStart,
+          requestedEnd,
+          initialCapital,
+          useMock
+        );
         return NextResponse.json(enriched, {
           headers: {
             "X-Data-Source": String(enriched.dataSource),
@@ -164,13 +223,13 @@ export async function POST(req: NextRequest) {
         });
       } catch (e: unknown) {
         const msg = e instanceof Error ? e.message : "backtest failed";
-        const isUserError = msg.includes("not yet supported") || msg.includes("Unsupported indicator");
+        const isUserError = msg.includes("Unsupported indicator") || msg.includes("Unknown indicator");
         console.error(`[backtest] ${symbol} failed`, e);
         return NextResponse.json({ error: msg, symbol }, { status: isUserError ? 400 : 500 });
       }
     }
 
-    const results: Record<string, unknown> = {};
+    const results: Record<string, EnrichedBacktestResult> = {};
     const errors: Record<string, string> = {};
     const metas: Record<string, { source: string; startDate?: string; endDate?: string }> = {};
 
@@ -185,12 +244,24 @@ export async function POST(req: NextRequest) {
             return;
           }
           try {
-            const enriched = await processSymbol(strategy, symbol, tf, requestedStart, requestedEnd, initialCapital, useMock);
+            const enriched = await Promise.race([
+              processSymbol(
+                strategy,
+                symbol,
+                tf,
+                requestedStart,
+                requestedEnd,
+                initialCapital,
+                useMock,
+                controller.signal
+              ),
+              abortPromise(controller.signal),
+            ]);
             results[symbol] = enriched;
             metas[symbol] = {
-              source: String((enriched as { dataSource: string }).dataSource),
-              startDate: (enriched as { startDate?: string }).startDate,
-              endDate: (enriched as { endDate?: string }).endDate,
+              source: enriched.dataSource,
+              startDate: enriched.startDate,
+              endDate: enriched.endDate,
             };
           } catch (e: unknown) {
             const msg = e instanceof Error ? e.message : String(e);
