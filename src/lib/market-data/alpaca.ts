@@ -1,6 +1,6 @@
 import type { OHLCV } from "@/lib/backtest/types";
 import type { FetchParams } from "./types";
-import { timeframeToAlpaca, resolveDateWindow, normalizeSymbol } from "./utils";
+import { timeframeToAlpaca, resolveDateWindow, normalizeSymbol, timeoutSignal } from "./utils";
 
 type AlpacaBar = {
   t: string; // RFC3339
@@ -52,7 +52,7 @@ export async function fetchAlpacaOHLCV(params: FetchParams): Promise<OHLCV[]> {
         "APCA-API-SECRET-KEY": secret,
         Accept: "application/json",
       },
-      signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
+      signal: timeoutSignal(params.signal, 10000),
     });
 
     if (!res.ok) {

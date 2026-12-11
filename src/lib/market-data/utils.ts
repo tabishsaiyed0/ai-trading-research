@@ -41,6 +41,15 @@ export function timeframeMs(tf: Timeframe): number {
   return map[tf];
 }
 
+// Yahoo intraday history limits (in calendar days). Daily is unbounded.
+const YAHOO_MAX_INTRADAY_DAYS: Partial<Record<Timeframe, number>> = {
+  "1m": 7,
+  "5m": 60,
+  "15m": 60,
+  "1h": 730,
+  "4h": 730,
+};
+
 export function resolveDateWindow(
   timeframe: Timeframe,
   startDate?: string,
@@ -70,9 +79,14 @@ export function resolveDateWindow(
     start = tmp;
   }
 
-  // Yahoo intraday limits: 1m ~ 7d, 5m/15m/1h ~ 60d max via query1
-  // Clamp start for intraday so we don't request > allowed range => still request but Yahoo may truncate.
-  // We keep 1y window for daily, but for minute we could warn. Keep as is, provider handles truncation.
+  // Clamp intraday requests to the provider's documented retention window.
+  const maxDays = YAHOO_MAX_INTRADAY_DAYS[timeframe];
+  if (maxDays != null) {
+    const earliest = new Date(end);
+    earliest.setDate(earliest.getDate() - maxDays);
+    if (start < earliest) start = earliest;
+  }
+
   return { start, end };
 }
 
@@ -100,21 +114,54 @@ export function cacheTtlForTimeframe(tf: Timeframe): number {
   }
 }
 
+/**
+ * Combine an optional caller signal with a hard timeout. Returns undefined only
+ * when neither is available (very old runtimes).
+ */
+export function timeoutSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal | undefined {
+  const timeout =
+    typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(timeoutMs)
+      : undefined;
+  if (!signal) return timeout;
+  if (!timeout) return signal;
+  const anyFn = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
+  return anyFn ? anyFn([signal, timeout]) : signal;
+}
+
 export function aggregateTo4h(bars: import("@/lib/backtest/types").OHLCV[]): import("@/lib/backtest/types").OHLCV[] {
-  if (bars.length === 0) return bars;
+  const sorted = dedupeSort(bars);
+  if (sorted.length === 0) return sorted;
+
   const out: import("@/lib/backtest/types").OHLCV[] = [];
-  for (let i = 0; i < bars.length; i += 4) {
-    const slice = bars.slice(i, i + 4);
-    if (slice.length === 0) continue;
+  let chunk: import("@/lib/backtest/types").OHLCV[] = [];
+  let currentDay = "";
+
+  const flush = () => {
+    if (chunk.length === 0) return;
     out.push({
-      timestamp: slice[0].timestamp,
-      open: slice[0].open,
-      high: Math.max(...slice.map((b) => b.high)),
-      low: Math.min(...slice.map((b) => b.low)),
-      close: slice[slice.length - 1].close,
-      volume: slice.reduce((a, b) => a + b.volume, 0),
+      timestamp: chunk[0].timestamp,
+      open: chunk[0].open,
+      high: Math.max(...chunk.map((b) => b.high)),
+      low: Math.min(...chunk.map((b) => b.low)),
+      close: chunk[chunk.length - 1].close,
+      volume: chunk.reduce((a, b) => a + b.volume, 0),
     });
+    chunk = [];
+  };
+
+  for (const bar of sorted) {
+    const day = bar.timestamp.slice(0, 10);
+    if (day !== currentDay) {
+      flush();
+      currentDay = day;
+    } else if (chunk.length === 4) {
+      flush();
+    }
+    chunk.push(bar);
   }
+  flush();
+
   return out;
 }
 

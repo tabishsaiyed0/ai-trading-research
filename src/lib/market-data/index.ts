@@ -69,7 +69,13 @@ export async function getOHLCV(params: FetchParams): Promise<FetchResult> {
 
   for (const prov of toTry) {
     try {
-      const bars = await prov.fn({ symbol, timeframe, startDate: start.toISOString(), endDate: end.toISOString() });
+      const bars = await prov.fn({
+        symbol,
+        timeframe,
+        startDate: start.toISOString(),
+        endDate: end.toISOString(),
+        signal: params.signal,
+      });
       const sorted = dedupeSort(bars);
 
       if (sorted.length < 10) {
@@ -99,13 +105,14 @@ export async function getOHLCVMulti(
   symbols: string[],
   timeframe: FetchParams["timeframe"],
   startDate?: string,
-  endDate?: string
+  endDate?: string,
+  signal?: AbortSignal
 ): Promise<Record<string, FetchResult | { error: string }>> {
   const unique = [...new Set(symbols.map(normalizeSymbol).filter(Boolean))];
   const entries = await Promise.all(
     unique.map(async (symbol) => {
       try {
-        const res = await getOHLCV({ symbol, timeframe, startDate, endDate });
+        const res = await getOHLCV({ symbol, timeframe, startDate, endDate, signal });
         return [symbol, res] as const;
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);

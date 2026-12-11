@@ -8,6 +8,7 @@ export type FetchParams = {
   startDate?: string; // ISO YYYY-MM-DD or ISO datetime
   endDate?: string;
   limit?: number; // soft cap
+  signal?: AbortSignal;
 };
 
 export type ProviderName = "redis" | "s3" | "yahoo" | "alpaca" | "mock";

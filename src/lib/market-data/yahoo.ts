@@ -6,6 +6,7 @@ import {
   resolveDateWindow,
   aggregateTo4h,
   normalizeSymbol,
+  timeoutSignal,
 } from "./utils";
 
 type YahooChartResponse = {
@@ -53,8 +54,8 @@ export async function fetchYahooOHLCV(params: FetchParams): Promise<OHLCV[]> {
       "User-Agent": "Mozilla/5.0 (compatible; ai-trading-research/1.0)",
       Accept: "application/json",
     },
-    // 10s timeout via abort signal if available
-    signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
+    // 10s timeout (combined with any caller-supplied abort signal)
+    signal: timeoutSignal(params.signal, 10000),
   });
 
   if (!res.ok) {
