@@ -20,9 +20,12 @@ export const indicatorSchema = z.discriminatedUnion("type", [
 ]);
 
 export const conditionSchema = z.object({
-  left: z.string().describe("e.g. close, SMA(20), RSI(14)"),
+  left: z
+    .string()
+    .min(1)
+    .describe("e.g. close, SMA(20), RSI(14), MACD(12,26,9), BBANDS_LOWER(20,2)"),
   operator: z.enum([">", "<", ">=", "<=", "==", "crosses_above", "crosses_below"]),
-  right: z.string().describe("e.g. close, SMA(50), 70, 30"),
+  right: z.string().min(1).describe("e.g. close, SMA(50), 70, 30"),
 });
 
 export const strategySchema = z.object({
