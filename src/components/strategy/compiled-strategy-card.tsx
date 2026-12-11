@@ -32,12 +32,16 @@ function ConditionGroup({ title, logic, conditions, footer }: ConditionGroupProp
 type CompiledStrategyCardProps = {
   strategy: Strategy;
   isBacktesting: boolean;
+  useMock: boolean;
+  onUseMockChange: (value: boolean) => void;
   onRunBacktest: () => void;
 };
 
 export function CompiledStrategyCard({
   strategy,
   isBacktesting,
+  useMock,
+  onUseMockChange,
   onRunBacktest,
 }: CompiledStrategyCardProps) {
   const riskFooter =
@@ -79,6 +83,15 @@ export function CompiledStrategyCard({
             {JSON.stringify(strategy, null, 2)}
           </pre>
         </details>
+        <label className="flex items-center gap-2 text-xs text-muted-foreground">
+          <input
+            type="checkbox"
+            checked={useMock}
+            onChange={(e) => onUseMockChange(e.target.checked)}
+            className="size-3.5 accent-emerald-600"
+          />
+          Use deterministic mock data (offline / reproducible)
+        </label>
         <Button
           onClick={onRunBacktest}
           disabled={isBacktesting}
@@ -90,7 +103,7 @@ export function CompiledStrategyCard({
             </>
           ) : (
             <>
-              <Play /> Run Backtest (500 bars mock)
+              <Play /> Run Backtest
             </>
           )}
         </Button>

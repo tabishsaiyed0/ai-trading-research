@@ -1,5 +1,5 @@
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import type { BacktestResult } from "@/lib/backtest/types";
+import type { BacktestResult, EnrichedBacktestResult } from "@/lib/backtest/types";
 import type { Strategy } from "@/lib/strategy/schema";
 import { getPrimaryMetrics, getSecondaryStats } from "@/lib/backtest/performance";
 import { StatTile } from "@/components/backtest/stat-tile";
@@ -7,19 +7,27 @@ import { PerformanceCharts } from "@/components/backtest/performance-charts";
 import { ExportButtons } from "@/components/backtest/export-buttons";
 
 type PerformanceCardProps = {
-  result: BacktestResult;
+  result: BacktestResult & Partial<Pick<EnrichedBacktestResult, "symbol" | "timeframe" | "dataSource" | "startDate" | "endDate">>;
   strategy?: Strategy | null;
 };
 
 export function PerformanceCard({ result, strategy }: PerformanceCardProps) {
   const primaryMetrics = getPrimaryMetrics(result);
   const secondaryStats = getSecondaryStats(result);
+  const range =
+    result.startDate && result.endDate ? `${result.startDate} → ${result.endDate}` : undefined;
+  const meta = [result.symbol, result.timeframe, result.dataSource, range].filter(Boolean).join(" • ");
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Performance — {result.strategyName}</CardTitle>
-        <ExportButtons result={result} strategy={strategy} />
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <CardTitle>Performance — {result.strategyName}</CardTitle>
+            {meta && <div className="mt-1 text-xs text-muted-foreground">{meta}</div>}
+          </div>
+          <ExportButtons result={result} strategy={strategy} />
+        </div>
       </CardHeader>
       <CardContent>
         <div className="grid grid-cols-3 gap-3">
