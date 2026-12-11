@@ -40,3 +40,12 @@ export type BacktestResult = {
   equityCurve: EquityPoint[];
   bars: number;
 };
+
+/** Backtest result returned by the API, enriched with universe/data metadata. */
+export type EnrichedBacktestResult = BacktestResult & {
+  symbol: string;
+  timeframe: string;
+  dataSource: string;
+  startDate?: string;
+  endDate?: string;
+};

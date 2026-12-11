@@ -1,6 +1,17 @@
-import { Strategy, Condition } from "../strategy/schema";
+import { Strategy, Condition, Indicator } from "../strategy/schema";
 import { OHLCV, BacktestResult, Trade, EquityPoint } from "./types";
 import { computeSeries } from "./indicators";
+
+// Bars per trading year used for CAGR/Sharpe annualisation.
+// Equity sessions are assumed to be 6.5 hours (390 minutes), 252 days/year.
+const PERIODS_PER_YEAR: Record<Strategy["universe"]["timeframe"], number> = {
+  "1m": 252 * 390,
+  "5m": 252 * 78,
+  "15m": 252 * 26,
+  "1h": 252 * 6.5,
+  "4h": (252 * 6.5) / 4,
+  "1d": 252,
+};
 
 function evalCondition(
   cond: Condition,
@@ -53,21 +64,44 @@ function evalLogic(
   return logic === "AND" ? results.every(Boolean) : results.some(Boolean);
 }
 
+function indicatorExpressions(ind: Indicator): string[] {
+  switch (ind.type) {
+    case "SMA":
+      return [`SMA(${ind.period})`];
+    case "EMA":
+      return [`EMA(${ind.period})`];
+    case "RSI":
+      return [`RSI(${ind.period})`];
+    case "MACD":
+      return [
+        `MACD(${ind.fast},${ind.slow},${ind.signal})`,
+        `MACD_SIGNAL(${ind.fast},${ind.slow},${ind.signal})`,
+        `MACD_HIST(${ind.fast},${ind.slow},${ind.signal})`,
+      ];
+    case "BBANDS":
+      return [
+        `BBANDS_UPPER(${ind.period},${ind.stdDev})`,
+        `BBANDS_MIDDLE(${ind.period},${ind.stdDev})`,
+        `BBANDS_LOWER(${ind.period},${ind.stdDev})`,
+      ];
+    default:
+      return [];
+  }
+}
+
 function collectIndicatorExprs(strategy: Strategy): string[] {
   const exprs = new Set<string>();
   for (const ind of strategy.indicators) {
-    if (ind.type === "SMA") exprs.add(`SMA(${ind.period})`);
-    if (ind.type === "EMA") exprs.add(`EMA(${ind.period})`);
-    if (ind.type === "RSI") exprs.add(`RSI(${ind.period})`);
-    // MACD/BBANDS are validated at schema level; if reached here they are unsupported in engine
+    for (const expr of indicatorExpressions(ind)) exprs.add(expr);
   }
+
+  // Pre-warm every condition operand so typos fail fast (and once), not mid-loop.
   const allConds = [...strategy.entry.conditions, ...strategy.exit.conditions];
   for (const c of allConds) {
     for (const expr of [c.left, c.right]) {
       const t = expr.trim();
       if (t === "" || !isNaN(Number(t)) || t.toLowerCase() === "close") continue;
-      // capture SMA(n)/EMA(n)/RSI(n) patterns — normalize later in computeSeries
-      if (/^(SMA|EMA|RSI)\(\d+\)$/i.test(t)) exprs.add(t);
+      exprs.add(t);
     }
   }
   return [...exprs];
@@ -78,15 +112,10 @@ export function runBacktest(
   ohlcv: OHLCV[],
   initialCapital = 10000
 ): BacktestResult {
+  if (ohlcv.length === 0) throw new Error("No OHLCV bars provided");
+
   const close = ohlcv.map((b) => b.close);
   const cache: Record<string, (number | null)[]> = {};
-
-  // Reject unsupported indicators early with actionable 400
-  for (const ind of strategy.indicators) {
-    if (ind.type === "MACD" || ind.type === "BBANDS") {
-      throw new Error(`Indicator ${ind.type} is not yet supported by the backtest engine. Use SMA/EMA/RSI.`);
-    }
-  }
 
   // Pre-warm all indicator series once (avoids per-bar per-condition recompute)
   const exprs = collectIndicatorExprs(strategy);
@@ -94,7 +123,11 @@ export function runBacktest(
     try {
       computeSeries(close, e, cache);
     } catch {
-      throw new Error(`Unsupported indicator expression in strategy: ${e}. Supported: close, SMA(n), EMA(n), RSI(n)`);
+      throw new Error(
+        `Unsupported indicator expression in strategy: ${e}. Supported: close, numeric literal, ` +
+          `SMA(n), EMA(n), RSI(n), MACD(fast,slow,signal), MACD_SIGNAL(...), MACD_HIST(...), ` +
+          `BBANDS_UPPER(period,stdDev), BBANDS_MIDDLE(...), BBANDS_LOWER(...)`
+      );
     }
   }
 
@@ -109,16 +142,7 @@ export function runBacktest(
   for (let i = 0; i < ohlcv.length; i++) {
     const bar = ohlcv[i];
     const price = bar.close;
-
-    let curEquity = equity;
-    if (position) {
-      const unrealized = (price - position.entryPrice) * position.qty;
-      curEquity = equity + unrealized;
-    }
-    equityCurve.push({ timestamp: bar.timestamp, equity: curEquity });
-    if (curEquity > peak) peak = curEquity;
-    const dd = peak === 0 ? 0 : ((peak - curEquity) / peak) * 100;
-    if (dd > maxDD) maxDD = dd;
+    let exitedThisBar = false;
 
     if (position) {
       if (bar.high > position.peakPrice) position.peakPrice = bar.high;
@@ -163,12 +187,12 @@ export function runBacktest(
           barsHeld: i - position.entryIdx,
         });
         position = null;
-        continue;
+        exitedThisBar = true;
       }
     }
 
-    // entry
-    if (!position) {
+    // entry (skip the exit bar to preserve one-action-per-bar behaviour)
+    if (!position && !exitedThisBar) {
       const shouldEnter = evalLogic(strategy.entry.conditions, strategy.entry.logic, i, close, cache);
       if (shouldEnter) {
         const sizing = strategy.positionSizing;
@@ -187,6 +211,16 @@ export function runBacktest(
         if (qty > 0 && Number.isFinite(qty)) position = { entryIdx: i, entryPrice: price, qty, peakPrice: price };
       }
     }
+
+    // Mark-to-market equity is recorded after all actions for the bar.
+    let curEquity = equity;
+    if (position) {
+      curEquity = equity + (price - position.entryPrice) * position.qty;
+    }
+    equityCurve.push({ timestamp: bar.timestamp, equity: curEquity });
+    if (curEquity > peak) peak = curEquity;
+    const dd = peak === 0 ? 0 : ((peak - curEquity) / peak) * 100;
+    if (dd > maxDD) maxDD = dd;
   }
 
   // close open position at last close
@@ -205,10 +239,14 @@ export function runBacktest(
       exitReason: "eod",
       barsHeld: ohlcv.length - 1 - position.entryIdx,
     });
+    // Keep the last curve point consistent with the forced close.
+    if (equityCurve.length > 0) {
+      equityCurve[equityCurve.length - 1] = { timestamp: last.timestamp, equity };
+    }
   }
 
   const finalEquity = equity;
-  const totalReturnPct = (finalEquity - initialCapital) / initialCapital * 100;
+  const totalReturnPct = ((finalEquity - initialCapital) / initialCapital) * 100;
   const wins = trades.filter((t) => t.pnl > 0);
   const losses = trades.filter((t) => t.pnl <= 0);
   const winRate = trades.length ? (wins.length / trades.length) * 100 : 0;
@@ -218,15 +256,20 @@ export function runBacktest(
   const grossLoss = Math.abs(losses.reduce((a, b) => a + b.pnl, 0));
   const profitFactor = grossLoss === 0 ? (grossProfit > 0 ? Infinity : 0) : grossProfit / grossLoss;
 
-  // sharpe (daily returns)
+  // Sharpe (period returns, annualised for the strategy timeframe)
   const returns: number[] = [];
-  for (let i = 1; i < equityCurve.length; i++) returns.push((equityCurve[i].equity - equityCurve[i - 1].equity) / equityCurve[i - 1].equity);
+  for (let i = 1; i < equityCurve.length; i++) {
+    const prev = equityCurve[i - 1].equity;
+    returns.push(prev === 0 ? 0 : (equityCurve[i].equity - prev) / prev);
+  }
   const mean = returns.length ? returns.reduce((a, b) => a + b, 0) / returns.length : 0;
   const std = returns.length ? Math.sqrt(returns.reduce((a, b) => a + (b - mean) ** 2, 0) / returns.length) : 0;
-  const sharpe = std === 0 ? 0 : (mean / std) * Math.sqrt(252);
+  const periodsPerYear = PERIODS_PER_YEAR[strategy.universe.timeframe] ?? 252;
+  const sharpe = std === 0 ? 0 : (mean / std) * Math.sqrt(periodsPerYear);
 
-  const years = ohlcv.length / 252;
-  const cagrPct = years > 0 ? (Math.pow(finalEquity / initialCapital, 1 / years) - 1) * 100 : 0;
+  const years = ohlcv.length / periodsPerYear;
+  const cagrPct =
+    years <= 0 ? 0 : finalEquity > 0 ? (Math.pow(finalEquity / initialCapital, 1 / years) - 1) * 100 : -100;
 
   return {
     strategyName: strategy.name,
